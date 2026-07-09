@@ -120,6 +120,51 @@ def _resolve_fi_ar_backend() -> tuple[str, bool]:
     return backend, allow_trtllm_fallback
 
 
+def _mnnvl_multicast_supported(world_size: int, group: ProcessGroup) -> bool:
+    """Whether the mnnvl (multimem) allreduce path is usable on this topology.
+
+    mnnvl performs an NVLink *multicast* (multimem) allreduce, which requires
+    every rank in ``group`` to belong to a single NVLink multicast domain (an
+    NVSwitch fabric). On NVLink-bridge / dual-island (e.g. 8x H200-NVL) / PCIe
+    topologies the ranks are not fully NVLink-connected, so no such domain
+    exists. Crucially, the FlashInfer mnnvl *workspace allocation* still
+    succeeds on those systems, so the reactive ``"multicast"`` exception path in
+    ``_create_workspace`` never fires; the failure only surfaces later as an
+    illegal memory access inside the multimem kernel during CUDA graph capture
+    (vLLM issue #48071).
+
+    Mirror the full-NVLink capability check already used by
+    ``custom_all_reduce`` (``current_platform.is_fully_connected``) so the
+    FlashInfer fused path makes the same topology decision as the runtime
+    allreduce dispatch instead of blindly committing to mnnvl.
+    """
+    if world_size <= 2:
+        return True
+    if not current_platform.is_cuda():
+        return False
+    try:
+        device_index = torch.cuda.current_device()
+        physical_device_id = current_platform.visible_device_id_to_physical_device_id(
+            device_index
+        )
+        tensor = torch.tensor([physical_device_id], dtype=torch.int, device="cpu")
+        gather_list = [
+            torch.tensor([0], dtype=torch.int, device="cpu")
+            for _ in range(world_size)
+        ]
+        dist.all_gather(gather_list, tensor, group=group)
+        physical_device_ids = [t.item() for t in gather_list]
+        return bool(current_platform.is_fully_connected(physical_device_ids))
+    except Exception as e:  # pragma: no cover - defensive capability probe
+        logger.warning_once(
+            "Could not determine NVLink multicast capability for the FlashInfer "
+            "mnnvl allreduce backend (%s); assuming it is unsupported and "
+            "avoiding mnnvl to prevent an illegal memory access.",
+            e,
+        )
+        return False
+
+
 def get_fi_ar_workspace(
     world_size: int,
     rank: int,
@@ -146,6 +191,32 @@ def get_fi_ar_workspace(
             "Flashinfer allreduce is not supported for multi-node allreduce with "
             "'trtllm' backend. Please use 'mnnvl' backend instead."
         )
+
+    # Proactively verify that the mnnvl (multimem) path can actually work on
+    # this topology *before* creating its workspace. The mnnvl workspace
+    # allocation succeeds even on topologies without an NVLink multicast domain
+    # (NVLink-bridge / dual-island H200-NVL / PCIe), so the reactive
+    # "multicast" exception fallback below never fires there; the mnnvl multimem
+    # kernel then hits an illegal memory access at CUDA graph capture
+    # (vLLM issue #48071). Demote off mnnvl here, matching the topology decision
+    # custom_all_reduce / symm_mem already make on the runtime dispatch path.
+    if backend == "mnnvl" and not _mnnvl_multicast_supported(world_size, group):
+        if allow_trtllm_fallback:
+            logger.warning_once(
+                "FlashInfer mnnvl allreduce requires NVLink multicast across all "
+                "ranks (NVSwitch), which is unavailable on this topology "
+                "(NVLink-bridge / dual-island / PCIe). Falling back to the "
+                "trtllm backend for single-node fused allreduce."
+            )
+            backend = "trtllm"
+        else:
+            logger.warning_once(
+                "FlashInfer mnnvl allreduce requires NVLink multicast across all "
+                "ranks (NVSwitch), which is unavailable on this topology and no "
+                "single-node trtllm fallback is allowed; disabling FlashInfer "
+                "allreduce-norm fusion (falling back to standard allreduce)."
+            )
+            return None
 
     def _get_or_create(be: str):
         # Reuse the quant workspace if it was already created with the same backend
